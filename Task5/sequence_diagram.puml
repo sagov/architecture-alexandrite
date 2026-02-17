@@ -1,0 +1,105 @@
+@startuml
+' Настройка стиля
+skinparam participant {
+  BackgroundColor White
+  BorderColor Black
+  FontName Arial
+  FontSize 12
+}
+
+skinparam sequence {
+  ArrowColor Black
+  MessageAlignment center
+  LifeLineBorderColor Black
+}
+
+actor "Оператор MES" as Operator
+participant "Браузер (React)" as Browser
+participant "MES API (C#)" as MESAPI
+participant "Redis Cache" as Redis
+participant "PostgreSQL" as PostgreSQL
+participant "RabbitMQ" as RabbitMQ
+
+== Сценарий 1: Чтение списка заказов (дашборд) ==
+
+Operator -> Browser: Открывает страницу заказов
+activate Browser
+
+Browser -> MESAPI: GET /api/orders/dashboard
+activate MESAPI
+
+MESAPI -> Redis: GET dashboard:orders:v2
+activate Redis
+
+alt Кеш найден (Cache Hit)
+    Redis --> MESAPI: Данные из кеша
+    deactivate Redis
+    MESAPI --> Browser: 200 OK (кешированные данные)
+    deactivate MESAPI
+    Browser --> Operator: Отображение списка заказов
+    deactivate Browser
+
+else Кеш не найден (Cache Miss)
+    Redis --> MESAPI: null
+    deactivate Redis
+
+    MESAPI -> PostgreSQL: SELECT * FROM orders
+    note right: WHERE status IN ('open','in_progress')\nORDER BY priority, created_at\nLIMIT 100
+    activate PostgreSQL
+    PostgreSQL --> MESAPI: Результат запроса (100 заказов)
+    deactivate PostgreSQL
+
+    MESAPI -> Redis: SETEX dashboard:orders:v2, 30, data
+    note right: TTL = 30 секунд
+    activate Redis
+    Redis --> MESAPI: OK
+    deactivate Redis
+
+    MESAPI --> Browser: 200 OK (свежие данные)
+    deactivate MESAPI
+    Browser --> Operator: Отображение списка заказов
+    deactivate Browser
+end
+
+== Сценарий 2: Изменение статуса заказа ==
+
+Operator -> Browser: Берет заказ в работу (кнопка "Start")
+activate Browser
+
+Browser -> MESAPI: POST /api/orders/{orderId}/status
+note right: Статус: SUBMITTED → MANUFACTURING_STARTED
+activate MESAPI
+
+MESAPI -> PostgreSQL: UPDATE orders SET status='MANUFACTURING_STARTED' WHERE id=orderId
+activate PostgreSQL
+PostgreSQL --> MESAPI: UPDATE OK
+deactivate PostgreSQL
+
+note over MESAPI, Redis: Инвалидация кеша дашборда
+
+MESAPI -> Redis: DEL dashboard:orders:v2
+activate Redis
+Redis --> MESAPI: 1 (ключ удален)
+deactivate Redis
+
+MESAPI -> Redis: DEL dashboard:orders:v1
+note right: Удаление старой версии (если есть)
+activate Redis
+Redis --> MESAPI: OK
+deactivate Redis
+
+note over MESAPI, RabbitMQ: Отправка уведомления в CRM
+
+MESAPI -> RabbitMQ: Publish order.status.updated
+activate RabbitMQ
+RabbitMQ --> MESAPI: ACK
+deactivate RabbitMQ
+
+MESAPI --> Browser: 200 OK (статус обновлен)
+deactivate MESAPI
+Browser --> Operator: Заказ появился в работе
+deactivate Browser
+
+
+
+@enduml
